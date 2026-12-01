@@ -1,4 +1,5 @@
 This is a i2s to Bluetooth bridge for Martendo32 or other retro-go based devices.
+This firmware is compatible with the Martendo32 Black Edition.
 You can enjoy fine stereo sound with the Martendo32 Mp3 Player App ;)
 Simply use an M5 Atom Echo and connect it to the Martendo32.
 Just put the Bluetooth Speaker / Headphones in pairing mode, and press the pairing button on the M5.
@@ -24,11 +25,13 @@ GPIO 22      <->      NS4168 PIN4 (I²S DATA)
 
 GPIO 39      ->       Pairing Button (connect Button to GND and GPIO39)
 
-GPIO 27      ->       Status LED (SK6812, NEOPIXEL LED)
+GPIO 27      ->       RGB Status LED (SK6812, NEOPIXEL LED)
+
+GPIO 12      ->       Status LED (plain LED, flash rate = BT state)
 
 
- Status LED:
- ----------
+ RGB Status LED:
+ ---------------
  - green — streaming
  - blue — connected, no audio
  - orange pulse — connecting
