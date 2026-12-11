@@ -5,6 +5,9 @@
 #include <Adafruit_NeoPixel.h>
 #include <nvs.h>
 #include <nvs_flash.h>
+#include <ctype.h>
+#include <string.h>
+#include <stdarg.h>
 
 // ── M5 Echo I2S RX pin mapping (retro-go input) ──────────────
 #define PIN_RX_BCK      19
@@ -14,6 +17,16 @@
 #define PIN_BTN         4   // press this button to pair a new device
 #define PIN_LED         27      // SK6812 RGB LED (NEOPIXEL)
 #define PIN_STATUS_LED  12//13      // plain status LED (flash rate = BT state)
+
+// ── UART2 command link to the Martendo32 main MCU (ESP32-P4) ──
+// WROOM TX (GPIO23) -> P4 IO9 (RX),  WROOM RX (GPIO18) <- P4 IO8 (TX).
+// UART0 (GPIO1/GPIO3) stays untouched: programming + Serial debug logs.
+#define PIN_LINK_TX     23
+#define PIN_LINK_RX     18
+#define LINK_BAUD       115200
+#define PROTO_VERSION   1
+#define SCAN_TIMEOUT_MS_DEFAULT 30000UL
+#define TARGET_TIMEOUT_MS       30000UL
 // PLAIN LED STATE
 // connected = ON
 // connecting = medium blink 250ms
@@ -40,6 +53,27 @@
 static BluetoothA2DPSource a2dp_source;
 static StreamBufferHandle_t a2dp_buf;
 static Adafruit_NeoPixel   led(1, PIN_LED, NEO_GRB + NEO_KHZ800);
+static HardwareSerial      BTLink(2);   // UART2 -> ESP32-P4 command link
+
+// ── P4 command-link state ─────────────────────────────────────
+// MODE_AUTO:   autonomous (boot / button): connect first sink found.
+// MODE_SCAN:   P4 requested a scan: collect devices, keep scanning.
+// MODE_TARGET: P4 selected a device: connect when its MAC appears.
+// MODE_IDLE:   scan/target stopped, not scanning (until next command).
+enum LinkMode { MODE_AUTO = 0, MODE_SCAN, MODE_TARGET, MODE_IDLE };
+static volatile int      link_mode     = MODE_AUTO;
+static esp_bd_addr_t     target_peer;                    // valid if target_valid
+static volatile bool     target_valid  = false;
+static volatile bool     target_failed = false;          // set by BT cb on failed connect
+static uint32_t          window_started_ms = 0;          // scan/target window start
+static uint32_t          window_timeout_ms = SCAN_TIMEOUT_MS_DEFAULT;
+static char              current_peer_name[33] = "";
+
+#define MAX_SCANNED 16
+struct ScannedDevice { esp_bd_addr_t bda; char name[33]; int rssi; };
+static ScannedDevice     scanned[MAX_SCANNED];
+static volatile int      scanned_count = 0;
+static SemaphoreHandle_t scanned_mutex = nullptr;
 
 #ifdef FIXED_SAMPLE_RATE
 static volatile uint32_t input_hz            = FIXED_SAMPLE_RATE;
@@ -74,6 +108,89 @@ static void persist_last_connection(const esp_bd_addr_t &bda) {
             nvs_commit(h);
         nvs_close(h);
     }
+}
+
+// ── P4 link helpers ───────────────────────────────────────────
+static void mac_to_str(const uint8_t *bda, char *out, size_t out_len) {
+    snprintf(out, out_len, "%02X:%02X:%02X:%02X:%02X:%02X",
+             bda[0], bda[1], bda[2], bda[3], bda[4], bda[5]);
+}
+
+static bool mac_is_zero(const uint8_t *bda) {
+    for (int i = 0; i < ESP_BD_ADDR_LEN; i++) if (bda[i]) return false;
+    return true;
+}
+
+// Send one complete protocol line (single write, safe from BT callbacks).
+static void link_send(const char *line) {
+    BTLink.write(reinterpret_cast<const uint8_t *>(line), strlen(line));
+}
+
+static void link_printf(const char *fmt, ...) {
+    char buf[192];
+    va_list ap; va_start(ap, fmt);
+    vsnprintf(buf, sizeof(buf), fmt, ap);
+    va_end(ap);
+    link_send(buf);
+}
+
+// Accept "AA:BB:CC:DD:EE:FF", "AA-BB-..." or 12 hex digits. Returns false on garbage.
+static bool parse_mac(const char *s, esp_bd_addr_t out) {
+    char hex[13];
+    int n = 0;
+    for (const char *p = s; *p; p++) {
+        if (*p == ':' || *p == '-') continue;
+        if (!isxdigit((unsigned char)*p)) return false;
+        if (n >= 12) return false;
+        hex[n++] = *p;
+    }
+    if (n != 12) return false;
+    hex[12] = '\0';
+    for (int i = 0; i < ESP_BD_ADDR_LEN; i++) {
+        char byte_str[3] = {hex[2 * i], hex[2 * i + 1], '\0'};
+        out[i] = (uint8_t)strtoul(byte_str, nullptr, 16);
+    }
+    return true;
+}
+
+static const char *link_mode_name(int m) {
+    switch (m) {
+        case MODE_SCAN:   return "SCAN";
+        case MODE_TARGET: return "TARGET";
+        case MODE_IDLE:   return "IDLE";
+        default:          return "AUTO";
+    }
+}
+
+// Add/update device in scan list. Returns true if newly added.
+static bool scanned_add(const uint8_t *bda, const char *name, int rssi) {
+    bool added = false;
+    if (scanned_mutex && xSemaphoreTake(scanned_mutex, pdMS_TO_TICKS(20)) != pdTRUE)
+        return false;
+    int idx = -1;
+    for (int i = 0; i < scanned_count; i++)
+        if (memcmp(scanned[i].bda, bda, ESP_BD_ADDR_LEN) == 0) { idx = i; break; }
+    if (idx < 0 && scanned_count < MAX_SCANNED) {
+        idx = scanned_count++;
+        memcpy(scanned[idx].bda, bda, ESP_BD_ADDR_LEN);
+        added = true;
+    }
+    if (idx >= 0) {
+        scanned[idx].rssi = rssi;
+        if (name && name[0]) {
+            strncpy(scanned[idx].name, name, sizeof(scanned[idx].name) - 1);
+            scanned[idx].name[sizeof(scanned[idx].name) - 1] = '\0';
+        }
+    }
+    if (scanned_mutex) xSemaphoreGive(scanned_mutex);
+    return added;
+}
+
+static void scanned_clear(void) {
+    if (scanned_mutex && xSemaphoreTake(scanned_mutex, pdMS_TO_TICKS(20)) != pdTRUE)
+        return;
+    scanned_count = 0;
+    if (scanned_mutex) xSemaphoreGive(scanned_mutex);
 }
 
 // ── LED status ────────────────────────────────────────────────
@@ -178,6 +295,16 @@ static void on_bt_state_changed(esp_a2d_connection_state_t state, void*) {
                   state == ESP_A2D_CONNECTION_STATE_DISCONNECTING? "Disconnecting" : "?");
     if (state == ESP_A2D_CONNECTION_STATE_CONNECTED) {
         Serial.println("[BT] Sink connected");
+        // The library's last_connection is the device we just connected to
+        // (discovery match or NVS reconnect) — more reliable than current_peer,
+        // which the ssid callback never sets on the boot-reconnect path.
+        esp_bd_addr_t *lib_peer = a2dp_source.get_last_peer_address();
+        if (lib_peer && !mac_is_zero(*lib_peer))
+            memcpy(current_peer, *lib_peer, ESP_BD_ADDR_LEN);
+        char mac[18]; mac_to_str(current_peer, mac, sizeof(mac));
+        link_printf("EVT CONNECTED mac=%s name=%s\n", mac, current_peer_name);
+        // A manual target connection completed: back to autonomous behaviour.
+        if (link_mode == MODE_TARGET) { link_mode = MODE_AUTO; target_valid = false; }
         // Re-enable auto-reconnect now that we are paired with a real sink, so
         // a future drop (or reboot) healthily reconnects to this device. This
         // is deliberately NOT done in the button handler (see there for why).
@@ -197,7 +324,17 @@ static void on_bt_state_changed(esp_a2d_connection_state_t state, void*) {
         // user-switch intent is satisfied, so subsequent drops are real drops
         // and should auto-reconnect.
         user_disconnect_req = false;
+        const esp_bd_addr_t &peer = target_valid ? target_peer : current_peer;
+        char mac[18]; mac_to_str(peer, mac, sizeof(mac));
+        link_printf("EVT CONNECTING mac=%s\n", mac);
+    } else if (state == ESP_A2D_CONNECTION_STATE_DISCONNECTING) {
+        link_send("EVT DISCONNECTING\n");
     } else if (state == ESP_A2D_CONNECTION_STATE_DISCONNECTED) {
+        link_send("EVT DISCONNECTED\n");
+        // Genuine connect failure (not our own teardown, where
+        // user_disconnect_req is still set): let loop() end the target wait.
+        if (link_mode == MODE_TARGET && !user_disconnect_req)
+            target_failed = true;
         // A connection dropped. If this was NOT a user-initiated switch (button
         // press), kick off the library's native reconnect to the last device.
         // Discovery-initiated connections never arm the library's internal
@@ -205,7 +342,7 @@ static void on_bt_state_changed(esp_a2d_connection_state_t state, void*) {
         // "waiting" forever after e.g. a Philips power-cycle. reconnect() arms
         // that flag and retries connect_to(last_connection), which is exactly
         // the path that already works for the MS425.
-        if (!user_disconnect_req) {
+        if (!user_disconnect_req && link_mode == MODE_AUTO) {
             Serial.println("[BT] Sink dropped - reconnecting to last device...");
             a2dp_source.reconnect();
         }
@@ -214,8 +351,13 @@ static void on_bt_state_changed(esp_a2d_connection_state_t state, void*) {
 
 // ── Bluetooth discovery filter ────────────────────────────────
 // Called for every A2DP-compatible device found during inquiry. The library
-// already filters out incompatible classes-of-device before invoking this, so
-// returning true just accepts the first suitable sink (headphones, speaker...).
+// already filters out incompatible classes-of-device before invoking this.
+// Return value steers the library: true = stop discovery and connect to this
+// device, false = keep scanning. Behaviour depends on the link mode:
+//   MODE_AUTO   -> accept first sink (original autonomous/button behaviour)
+//   MODE_SCAN   -> record device, stream "DEV ..." to P4, keep scanning
+//   MODE_TARGET -> accept only the MAC the P4 selected, keep scanning otherwise
+//   MODE_IDLE   -> never auto-connect
 static bool on_ssid(const char *ssid, esp_bd_addr_t address, int rssi) {
     char mac[18];
     snprintf(mac, sizeof(mac), "%02x:%02x:%02x:%02x:%02x:%02x",
@@ -223,13 +365,236 @@ static bool on_ssid(const char *ssid, esp_bd_addr_t address, int rssi) {
              address[3], address[4], address[5]);
     Serial.printf("[SSID] Found sink: \"%s\" (%s) RSSI=%d\n", ssid, mac, rssi);
     memcpy(current_peer, address, ESP_BD_ADDR_LEN);
-    return true;
+    if (ssid) {
+        strncpy(current_peer_name, ssid, sizeof(current_peer_name) - 1);
+        current_peer_name[sizeof(current_peer_name) - 1] = '\0';
+    }
+    switch (link_mode) {
+        case MODE_SCAN: {
+            if (scanned_add(address, ssid, rssi)) {
+                char umac[18]; mac_to_str(address, umac, sizeof(umac));
+                link_printf("DEV mac=%s rssi=%d name=%s\n", umac, rssi, ssid ? ssid : "");
+            }
+            return false;
+        }
+        case MODE_TARGET: {
+            // Silently remember other sinks too (LIST/index stays usable).
+            scanned_add(address, ssid, rssi);
+            if (target_valid && memcmp(address, target_peer, ESP_BD_ADDR_LEN) == 0)
+                return true;   // library cancels discovery and connects
+            return false;
+        }
+        case MODE_IDLE:
+            return false;
+        default:   // MODE_AUTO
+            return true;
+    }
+}
+
+// ── P4 command-link handling (loop context) ───────────────────
+// Line protocol, 115200 8N1, '\n'-terminated, case-insensitive commands:
+//   PING | STATUS | SCAN [secs] | LIST | CONNECT <mac|index>
+//   DISCONNECT | RECONNECT | STOP | VERSION | HELP
+// Responses: PONG / STATUS ... / DEV ... / OK ... / ERR ...
+// Unsolicited: EVT READY|CONNECTED|CONNECTING|DISCONNECTED|SCAN_END|...
+// See README.md "P4 UART command interface" for the full specification.
+
+static void bt_restart_discovery(int mode) {
+    // Same teardown/start sequence as the pairing button handler.
+    link_mode = mode;
+    window_started_ms = millis();
+    target_failed = false;
+    user_disconnect_req = true;
+    a2dp_source.set_auto_reconnect(false);
+    a2dp_source.end(false);
+    delay(300);
+    a2dp_source.start(BT_DEVICE_NAME);
+}
+
+// Enter scan/target mode, reusing an already-running discovery if possible.
+static void ensure_discovery_mode(int mode) {
+    if (bt_state == ESP_A2D_CONNECTION_STATE_CONNECTED ||
+        bt_state == ESP_A2D_CONNECTION_STATE_CONNECTING) {
+        bt_restart_discovery(mode);          // switch away from current sink
+    } else if (a2dp_source.is_discovery_active()) {
+        link_mode = mode;                    // just steer the ssid callback
+        window_started_ms = millis();
+        target_failed = false;
+    } else {
+        bt_restart_discovery(mode);          // idle/stopped: fresh start
+    }
+}
+
+static void stop_scan_window(bool announce) {
+    if (a2dp_source.is_discovery_active())
+        a2dp_source.cancel_discovery();
+    link_mode = MODE_IDLE;
+    target_valid = false;
+    target_failed = false;
+    if (announce)
+        link_printf("EVT SCAN_END n=%d\n", scanned_count);
+}
+
+static void cmd_status(void) {
+    const char *bt = "DISCONNECTED";
+    if (bt_state == ESP_A2D_CONNECTION_STATE_CONNECTED)         bt = "CONNECTED";
+    else if (bt_state == ESP_A2D_CONNECTION_STATE_CONNECTING)   bt = "CONNECTING";
+    else if (bt_state == ESP_A2D_CONNECTION_STATE_DISCONNECTING) bt = "DISCONNECTING";
+    const esp_bd_addr_t &peer =
+        (link_mode == MODE_TARGET && target_valid) ? target_peer : current_peer;
+    char mac[18]; mac_to_str(peer, mac, sizeof(mac));
+    // name goes last: it is free text and may contain spaces; take rest of line.
+    link_printf("STATUS bt=%s mac=%s mode=%s scanned=%d name=%s\n",
+                bt, mac, link_mode_name(link_mode), scanned_count, current_peer_name);
+}
+
+static void cmd_list(void) {
+    int n = scanned_count;
+    for (int i = 0; i < n; i++) {
+        ScannedDevice d;
+        bool locked = scanned_mutex &&
+                      xSemaphoreTake(scanned_mutex, pdMS_TO_TICKS(20)) == pdTRUE;
+        d = scanned[i];
+        if (locked) xSemaphoreGive(scanned_mutex);
+        char umac[18]; mac_to_str(d.bda, umac, sizeof(umac));
+        link_printf("DEV mac=%s rssi=%d name=%s\n", umac, d.rssi, d.name);
+    }
+    link_printf("OK ENDLIST n=%d\n", n);
+}
+
+static void btlink_handle_command(char *line) {
+    while (*line == ' ' || *line == '\t') line++;
+    if (!*line) return;
+    char *arg = line;
+    while (*arg && *arg != ' ' && *arg != '\t') arg++;
+    if (*arg) { *arg++ = '\0'; while (*arg == ' ' || *arg == '\t') arg++; }
+    char cmd[24];
+    strncpy(cmd, line, sizeof(cmd) - 1); cmd[sizeof(cmd) - 1] = '\0';
+    for (char *p = cmd; *p; p++) *p = toupper((unsigned char)*p);
+
+    if (strcmp(cmd, "PING") == 0) {
+        link_send("PONG\n");
+    } else if (strcmp(cmd, "VERSION") == 0) {
+        link_printf("OK VERSION proto=%d name=%s\n", PROTO_VERSION, BT_DEVICE_NAME);
+    } else if (strcmp(cmd, "HELP") == 0) {
+        link_send("OK HELP PING STATUS SCAN LIST CONNECT DISCONNECT RECONNECT STOP VERSION\n");
+    } else if (strcmp(cmd, "STATUS") == 0) {
+        cmd_status();
+    } else if (strcmp(cmd, "LIST") == 0) {
+        cmd_list();
+    } else if (strcmp(cmd, "SCAN") == 0) {
+        unsigned long secs = SCAN_TIMEOUT_MS_DEFAULT / 1000;
+        if (*arg) {
+            secs = strtoul(arg, nullptr, 10);
+            if (secs < 5) secs = 5;
+            if (secs > 120) secs = 120;
+        }
+        window_timeout_ms = secs * 1000UL;
+        target_valid = false;
+        scanned_clear();
+        ensure_discovery_mode(MODE_SCAN);
+        link_printf("OK SCANNING secs=%lu\n", secs);
+    } else if (strcmp(cmd, "CONNECT") == 0) {
+        esp_bd_addr_t mac;
+        bool ok = false;
+        // Short all-digit argument = index into the scanned list (0-based).
+        bool all_digits = *arg != '\0';
+        for (const char *p = arg; *p; p++) if (!isdigit((unsigned char)*p)) all_digits = false;
+        if (all_digits && strlen(arg) <= 2) {
+            int idx = atoi(arg);
+            if (idx >= 0 && idx < scanned_count && scanned_mutex &&
+                xSemaphoreTake(scanned_mutex, pdMS_TO_TICKS(20)) == pdTRUE) {
+                memcpy(mac, scanned[idx].bda, ESP_BD_ADDR_LEN);
+                xSemaphoreGive(scanned_mutex);
+                ok = true;
+            }
+        } else {
+            ok = parse_mac(arg, mac);
+        }
+        char umac[18];
+        if (!ok) { link_send("ERR bad_arg\n"); return; }
+        mac_to_str(mac, umac, sizeof(umac));
+        if (bt_state == ESP_A2D_CONNECTION_STATE_CONNECTED &&
+            memcmp(mac, current_peer, ESP_BD_ADDR_LEN) == 0) {
+            link_printf("OK CONNECTED mac=%s\n", umac);
+            return;
+        }
+        memcpy(target_peer, mac, ESP_BD_ADDR_LEN);
+        target_valid = true;
+        window_timeout_ms = TARGET_TIMEOUT_MS;
+        ensure_discovery_mode(MODE_TARGET);
+        link_printf("OK CONNECTING mac=%s\n", umac);
+    } else if (strcmp(cmd, "DISCONNECT") == 0) {
+        if (a2dp_source.is_discovery_active())
+            a2dp_source.cancel_discovery();
+        target_valid = false;
+        user_disconnect_req = true;
+        link_mode = MODE_IDLE;
+        a2dp_source.set_auto_reconnect(false);
+        a2dp_source.disconnect();
+        link_send("OK DISCONNECTING\n");
+    } else if (strcmp(cmd, "RECONNECT") == 0) {
+        if (a2dp_source.is_discovery_active())
+            a2dp_source.cancel_discovery();
+        target_valid = false;
+        user_disconnect_req = false;
+        link_mode = MODE_AUTO;
+        link_send(a2dp_source.reconnect() ? "OK RECONNECTING\n" : "ERR no_last_device\n");
+    } else if (strcmp(cmd, "STOP") == 0) {
+        if (link_mode == MODE_SCAN || link_mode == MODE_TARGET)
+            stop_scan_window(true);   // sends EVT SCAN_END
+        link_send("OK STOPPED\n");
+    } else {
+        link_send("ERR unknown_cmd\n");
+    }
+}
+
+static void btlink_poll(void) {
+    static char line[128];
+    static uint8_t len = 0;
+    while (BTLink.available() > 0) {
+        int c = BTLink.read();
+        if (c == '\n' || c == '\r') {
+            if (len > 0) { line[len] = '\0'; len = 0; btlink_handle_command(line); }
+        } else if (len < sizeof(line) - 1) {
+            line[len++] = (char)c;
+        }
+    }
+}
+
+static void btlink_check_timeouts(void) {
+    // Watchdog: if discovery silently died (e.g. a STOP's cancel landed just
+    // before a CONNECT switched modes), restart it. 15 s is safely above the
+    // library's ~10 s stack-up delay after start(), so a fresh restart in
+    // progress is never mistaken for a dead discovery.
+    if ((link_mode == MODE_SCAN || link_mode == MODE_TARGET) &&
+        bt_state == ESP_A2D_CONNECTION_STATE_DISCONNECTED &&
+        !a2dp_source.is_discovery_active() &&
+        millis() - window_started_ms > 15000UL) {
+        bt_restart_discovery(link_mode);
+        return;
+    }
+    if (link_mode == MODE_SCAN) {
+        if (millis() - window_started_ms >= window_timeout_ms)
+            stop_scan_window(true);
+    } else if (link_mode == MODE_TARGET) {
+        bool failed = target_failed;
+        bool timed_out = (millis() - window_started_ms >= window_timeout_ms);
+        if (failed || timed_out) {
+            char umac[18]; mac_to_str(target_peer, umac, sizeof(umac));
+            stop_scan_window(false);
+            link_printf("EVT %s mac=%s\n", failed ? "CONNECT_FAILED" : "CONNECT_TIMEOUT", umac);
+        }
+    }
 }
 
 // ── Setup ─────────────────────────────────────────────────────
 void setup(void)
 {
     Serial.begin(115200);
+    BTLink.setRxBufferSize(512);
+    BTLink.begin(LINK_BAUD, SERIAL_8N1, PIN_LINK_RX, PIN_LINK_TX);
+    scanned_mutex = xSemaphoreCreateMutex();
     delay(1000);
     Serial.println("\n=== M5 Echo  I2S -> BT Speaker ===");
     Serial.printf("RX pins: BCK=%d  WS=%d  DATA=%d\n",
@@ -278,6 +643,7 @@ void setup(void)
     a2dp_source.set_ssid_callback(on_ssid);
     a2dp_source.set_auto_reconnect(true);
     a2dp_source.start(BT_DEVICE_NAME);
+    link_printf("EVT READY proto=%d\n", PROTO_VERSION);
 
     Serial.println("[Ready] Waiting for retro-go I2S audio...\n");
 }
@@ -382,6 +748,10 @@ void loop(void)
         last_servo = millis();
     }
 
+    // P4 command link (UART2): non-blocking line input + scan/target timeouts.
+    btlink_poll();
+    btlink_check_timeouts();
+
     // Button → reconnect BT: force a fresh discovery (instead of always
     // reconnecting to the last-paired device). auto-reconnect must be off
     // during the scan so start() performs an inquiry instead of connecting
@@ -394,6 +764,9 @@ void loop(void)
             // doesn't immediately auto-reconnect to the device we are leaving.
             // Cleared below once the new discovery connection is established.
             user_disconnect_req = true;
+            link_mode = MODE_AUTO;    // button = autonomous first-found pairing
+            target_valid = false;
+            target_failed = false;
             // Do a clean full restart of the A2DP source. A bare
             // disconnect()+start() can leave the library's internal state
             // machine stuck in DISCOVERING when the old sink completes its
